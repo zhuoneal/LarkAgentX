@@ -115,15 +115,19 @@ function Thread({ account: a, chatId, chat, onChanged }: { account: Account; cha
   const [hasMore, setHasMore] = useState(false)
   const [topics, setTopics] = useState<Topic[]>([])
   const [anchor, setAnchor] = useState<string | null>(null)   // null = 全部，'' = 主会话，其它 = 某个话题
+  const [topicHistory, setTopicHistory] = useState<{ anchor: string; before?: number }>()
+  const [imageRevision, setImageRevision] = useState(0)
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
   const [pulling, setPulling] = useState(false)
   const [savingArchive, setSavingArchive] = useState(false)
   const box = useRef<HTMLDivElement>(null)
+  const currentAnchor = useRef(anchor)
   const stick = useRef(true)
   const keepFrom = useRef<number | null>(null)
   const base = `/accounts/${enc(a.id)}/chats/${enc(chatId)}`
   const name = chat?.name || chatId
+  const group = chat?.chat_type === 2 || chat?.chat_type === 3
 
   const url = (extra: Record<string, string>) => {
     const p = new URLSearchParams(extra)
@@ -132,12 +136,15 @@ function Thread({ account: a, chatId, chat, onChanged }: { account: Account; cha
   }
   const load = async () => {
     const r = await api<{ messages: Message[]; has_more: boolean }>('GET', url({ limit: '50' }))
+    if (currentAnchor.current !== anchor) return
     setHasMore(r.has_more)
     setMsgs(r.messages)
   }
+  const loadTopics = async () => setTopics(await api<Topic[]>('GET', `${base}/topics`))
   // 只把新消息合并进来,不动已经翻出来的老消息
   const poll = async () => {
     const r = await api<{ messages: Message[] }>('GET', url({ limit: '50' }))
+    if (currentAnchor.current !== anchor) return
     setMsgs((cur) => {
       if (!cur) return r.messages
       const ids = new Set(cur.map((m) => m.id))
@@ -146,12 +153,13 @@ function Thread({ account: a, chatId, chat, onChanged }: { account: Account; cha
     })
   }
   useEffect(() => {
+    currentAnchor.current = anchor
     setMsgs(null)
     stick.current = true
     void attempt(load)
   }, [anchor, chatId])
   useEffect(() => {
-    api<Topic[]>('GET', `${base}/topics`).then(setTopics).catch(() => {})
+    void loadTopics().catch(() => {})
   }, [base])
   usePoll(() => void poll().catch(() => {}), 3000)
 
@@ -200,9 +208,17 @@ function Thread({ account: a, chatId, chat, onChanged }: { account: Account; cha
   const pull = () => attempt(async () => {
     setPulling(true)
     try {
-      const r = await api<{ pulled: number; at_start: boolean }>('POST', `${base}/history`, { count: 50 })
+      const before = topicHistory?.anchor === anchor ? topicHistory?.before : undefined
+      const r = await api<{ pulled: number; at_start: boolean; next_before?: number | null }>(
+        'POST', `${base}/history`, { count: 50, anchor: anchor || undefined, before_position: before },
+      )
+      if (anchor) setTopicHistory({ anchor, before: r.next_before ?? undefined })
       toast(r.pulled ? `拉取了 ${r.pulled} 条历史消息` : r.at_start ? '已经是最早的消息了' : '没有新的历史消息')
-      await load()
+      if (currentAnchor.current === anchor) {
+        await load()
+        setImageRevision((revision) => revision + 1)
+      }
+      await loadTopics()
       onChanged()
     } finally {
       setPulling(false)
@@ -226,10 +242,17 @@ function Thread({ account: a, chatId, chat, onChanged }: { account: Account; cha
     }
   })
 
-  const chips: { v: string | null; label: string }[] = topics.length
-    ? [{ v: null, label: '全部' }, { v: '', label: '主会话' }, ...topics.map((t) => ({ v: t.anchor, label: `${t.title || t.anchor.slice(0, 6)} · ${t.count}` }))]
+  const activeTopic = topics.find((t) => t.anchor === anchor)
+  const chips: { v: string | null; label: string }[] = topics.length || anchor
+    ? [
+        { v: null, label: '全部' },
+        { v: '', label: '主会话' },
+        ...topics.map((t) => ({ v: t.anchor, label: `${t.title || t.anchor.slice(0, 6)} · ${t.count}` })),
+        ...(anchor && !activeTopic ? [{ v: anchor, label: '当前话题' }] : []),
+      ]
     : []
-  const topicName = anchor ? topics.find((t) => t.anchor === anchor)?.title : ''
+  const topicName = activeTopic?.title
+  const historyLabel = anchor ? '拉取话题历史' : '拉取历史'
 
   return (
     <section className="flex min-h-0 min-w-0 flex-col">
@@ -238,11 +261,11 @@ function Thread({ account: a, chatId, chat, onChanged }: { account: Account; cha
         <h2 className="min-w-0 truncate text-body font-medium">{name}</h2>
         <Tag>{CHAT_TYPE[chat?.chat_type ?? 0] ?? '会话'}</Tag>
         <div className="ml-auto flex flex-wrap items-center gap-x-1 gap-y-2">
-          {(chat?.chat_type === 2 || chat?.chat_type === 3) && (
+          {group && (
             <label className="mr-2 flex cursor-pointer items-center gap-2 text-small text-fg-2">
               自动保存原图
               <Switch
-                checked={chat.image_archive_enabled ?? false}
+                checked={chat?.image_archive_enabled ?? false}
                 disabled={savingArchive}
                 onChange={toggleArchive}
                 label="自动保存原图"
@@ -256,8 +279,8 @@ function Thread({ account: a, chatId, chat, onChanged }: { account: Account; cha
           <Tip label="开启新的 Agent 上下文（等同于发送 /clear）">
             <Button size="icon" variant="ghost" aria-label="开启新会话" onClick={reset}><Eraser /></Button>
           </Tip>
-          <Tip label="从飞书拉取更早的 50 条历史">
-            <Button size="icon" variant="ghost" aria-label="拉取历史" disabled={pulling} onClick={pull}>{pulling ? <Loader2 className="spin" /> : <ArrowDownToLine />}</Button>
+          <Tip label={historyLabel}>
+            <Button size="icon" variant="ghost" aria-label={historyLabel} disabled={pulling} onClick={pull}>{pulling ? <Loader2 className="spin" /> : <ArrowDownToLine />}</Button>
           </Tip>
         </div>
       </div>
@@ -304,7 +327,7 @@ function Thread({ account: a, chatId, chat, onChanged }: { account: Account; cha
                     {!grouped && !out && <span className="mb-1 text-caption text-fg-3">{m.sender}</span>}
                     {!grouped && out && m.agent && <span className="mb-1 text-caption text-fg-3">Agent</span>}
                     {m.type === 'IMAGE' ? (
-                      <ChatImage src={`/api${base}/messages/${m.id}/image`} />
+                      <ChatImage key={imageRevision} src={`/api${base}/messages/${m.id}/image`} />
                     ) : (
                       <Tip label={fmtTime(m.time)}>
                         <div className={cn('rounded-md px-3 py-2 text-body break-words whitespace-pre-wrap', out ? 'bg-accent-soft' : 'bg-fill-2', isMedia(m) && 'text-fg-3 italic')}>
@@ -313,6 +336,18 @@ function Thread({ account: a, chatId, chat, onChanged }: { account: Account; cha
                       </Tip>
                     )}
                   </div>
+                  {group && !anchor && m.type !== 'SYSTEM' && (!m.anchor || m.anchor === m.msg_id) && (
+                    <Tip label="查看消息下的话题">
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label="查看消息下的话题"
+                        onClick={() => setAnchor(topics.find((topic) => topic.root_id === m.msg_id)?.anchor ?? m.msg_id)}
+                      >
+                        <MessagesSquare />
+                      </Button>
+                    </Tip>
+                  )}
                 </div>
               </div>
             )

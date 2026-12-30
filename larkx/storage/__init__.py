@@ -5,6 +5,7 @@ from sqlalchemy import and_, create_engine, desc, exists, func, or_
 from sqlalchemy.orm import aliased, sessionmaker
 from .. import accounts
 from ..config import load_config
+from ..media import IMAGE_MESSAGE_TYPE, extract_resource_key
 from .models import AgentSent, AgentSession, Base, Chat, Message, PendingMessage, Task
 
 
@@ -15,13 +16,35 @@ def _json_default(o):
     return str(o)
 
 
+def _stored_image_key(data: str) -> str:
+    try:
+        content = json.loads(data)
+    except (TypeError, json.JSONDecodeError):
+        return ''
+    return extract_resource_key(IMAGE_MESSAGE_TYPE, content) if isinstance(content, dict) else ''
+
+
+def _stored_content_data(msg: dict) -> str:
+    data = msg.get('content_data')
+    if data is None:
+        return ''
+    serialized = json.dumps(data, ensure_ascii=False, default=_json_default)
+    limit = 20000  # 保持现有消息库对单条消息元数据的长度限制
+    if len(serialized) > limit and msg.get('msg_type') == IMAGE_MESSAGE_TYPE:
+        key = extract_resource_key(IMAGE_MESSAGE_TYPE, data)
+        if key:
+            return json.dumps({'imageV2': {'imageKey': key}})
+    return serialized[:limit]
+
+
 def _without_echo_twins(q):
     """旧版 lark send 用本地 id 落库,WS 回显又插了一条,同一条消息存了两份。
     没有 position 的那份是多余的:只在读取时滤掉,不动用户数据。没有孪生的(监听没开时发的)照常显示。"""
     twin = aliased(Message)
     has_twin = exists().where(and_(twin.chat_id == Message.chat_id, twin.sender_id == Message.sender_id, twin.content == Message.content,
                                    twin.position > 0, func.abs(twin.create_time - Message.create_time) <= 60))
-    return q.filter(or_(Message.position > 0, ~has_twin))
+    # 话题回复可能只有 threadPosition。带真实根消息 ID 的记录不是旧版发送占位。
+    return q.filter(or_(Message.position > 0, and_(Message.scope == 'topic', Message.root_id.notin_(('', '0'))), ~has_twin))
 
 
 class Storage:
@@ -63,11 +86,19 @@ class Storage:
     def save_message(self, msg: dict, sender_name='', chat_name='', direction='in') -> bool:
         s = self.Session()
         try:
-            fields = dict(msg_id=str(msg['msg_id']), chat_id=str(msg['chat_id']), chat_name=chat_name or '', chat_type=msg.get('chat_type', 0), scope=msg.get('scope', 'chat'), anchor=msg.get('anchor', '') or '', root_id=msg.get('root_id', '') or '', parent_id=msg.get('parent_id', '') or '', sender_id=str(msg.get('from_id') or ''), sender_name=sender_name or '', msg_type=msg.get('msg_type', 0), msg_type_name=msg.get('msg_type_name', ''), content=msg.get('content', '') or '', content_data=json.dumps(msg.get('content_data'), ensure_ascii=False, default=_json_default)[:20000] if msg.get('content_data') is not None else '', position=msg.get('position') or 0, create_time=msg.get('create_time') or 0, direction=direction)
+            fields = dict(msg_id=str(msg['msg_id']), chat_id=str(msg['chat_id']), chat_name=chat_name or '', chat_type=msg.get('chat_type', 0), scope=msg.get('scope', 'chat'), anchor=msg.get('anchor', '') or '', root_id=msg.get('root_id', '') or '', parent_id=msg.get('parent_id', '') or '', sender_id=str(msg.get('from_id') or ''), sender_name=sender_name or '', msg_type=msg.get('msg_type', 0), msg_type_name=msg.get('msg_type_name', ''), content=msg.get('content', '') or '', content_data=_stored_content_data(msg), position=msg.get('position') or 0, create_time=msg.get('create_time') or 0, direction=direction)
             row = s.query(Message).filter_by(msg_id=fields['msg_id'], chat_id=fields['chat_id']).first()
             if row:
                 # lark send 先落的记录没有 position;WS 回显到达时用回显补全,并视作首次入库
                 if row.position or not fields['position']:
+                    if (fields['scope'] == 'topic' and fields['root_id'] not in ('', '0')
+                            and row.anchor in ('', row.msg_id) and row.anchor != fields['anchor']):
+                        row.scope, row.anchor, row.root_id = 'topic', fields['anchor'], fields['root_id']
+                    if (row.msg_type == IMAGE_MESSAGE_TYPE and not _stored_image_key(row.content_data)
+                            and _stored_image_key(fields['content_data'])):
+                        row.content_data = fields['content_data']
+                    if s.is_modified(row):
+                        s.commit()
                     return False
                 for k, v in fields.items():
                     setattr(row, k, v)
@@ -116,6 +147,12 @@ class Storage:
     def get_message(self, chat_id: str, message_id: int) -> Optional[Message]:
         with self.Session() as session:
             return session.query(Message).filter_by(chat_id=chat_id, id=message_id).one_or_none()
+
+    def has_topic(self, chat_id: str, anchor: str) -> bool:
+        with self.Session() as session:
+            return session.query(Message.id).filter(
+                Message.chat_id == chat_id, or_(Message.anchor == anchor, Message.msg_id == anchor)
+            ).first() is not None
 
     def get_chat_type(self, chat_id: str) -> Optional[int]:
         with self.Session() as session:
@@ -187,7 +224,7 @@ class Storage:
         finally:
             s.close()
 
-    def topic_summaries(self, chat_id: str):
+    def topic_summaries(self, chat_id: str) -> list:
         """某会话下的话题(anchor 非空)及各自消息数、最近时间。"""
         s = self.Session()
         try:
@@ -198,7 +235,13 @@ class Storage:
             for anchor, n, last in rows:
                 first = (s.query(Message).filter(Message.chat_id == str(chat_id), Message.anchor == anchor)
                          .order_by(Message.create_time, Message.id).first())
-                out.append({'anchor': anchor, 'count': n, 'last_time': last, 'title': (first.content or '')[:40] if first else ''})
+                root_id = first.root_id if first and first.root_id not in (None, '', '0') else anchor
+                root = s.query(Message).filter_by(chat_id=str(chat_id), msg_id=root_id).one_or_none()
+                title_msg = root or first
+                title = (title_msg.content or '')[:40] if title_msg else ''
+                if title_msg and title_msg.msg_type == IMAGE_MESSAGE_TYPE:
+                    title = '[图片]'
+                out.append({'anchor': anchor, 'root_id': root_id, 'count': n, 'last_time': last, 'title': title})
             out.sort(key=lambda t: t['last_time'] or 0, reverse=True)
             return out
         finally:
@@ -225,7 +268,11 @@ class Storage:
         s = self.Session()
         try:
             q = _without_echo_twins(s.query(Message)).filter(Message.chat_id == str(chat_id))
-            if anchor is not None:
+            if anchor:
+                root_id = (s.query(Message.root_id).filter_by(chat_id=str(chat_id), anchor=anchor)
+                           .filter(Message.root_id.notin_(('', '0'))).limit(1).scalar()) or anchor
+                q = q.filter(or_(Message.anchor == anchor, Message.msg_id == root_id))
+            elif anchor is not None:
                 q = q.filter(Message.anchor == anchor)
             if before:
                 q = q.filter(or_(Message.create_time < before[0], and_(Message.create_time == before[0], Message.id < before[1])))

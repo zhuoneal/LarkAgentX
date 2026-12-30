@@ -49,7 +49,7 @@ def resolve_scope(msg_id: str, msg_type: int, chat_type: int, root_id: str, thre
     if chat_type == 1:
         return ('chat', '')
     if root_id and root_id != '0':
-        return ('topic', thread_id or root_id)
+        return ('topic', thread_id if thread_id not in ('', '0') else root_id)
     # 话题群的根消息本身就开启一个话题(建群等系统提示除外);普通群每条消息也带 threadId=自身 id,不能据此判断
     if (thread_chat or chat_type == 3) and msg_type != 6:
         return ('topic', msg_id or '')
@@ -327,14 +327,30 @@ def decode_push_messages(raw: bytes):
     return push_messages(packet.get('payload') or b'')
 
 
-def push_messages(payload: bytes):
-    """新消息推送(PushMessagesRequest)里的消息。"""
+def push_messages(payload: bytes, *, topic: bool = False) -> list:
+    """普通消息和话题消息的推送包字段编号不同。"""
     if not payload:
         return []
-    pmr_d = protobuf_to_dict(P.PushMessagesRequest.FromString(payload))
-    at_me_map = pmr_d.get('messagesAtMe') or {}
-    return [message_dict(v, at_me=bool(at_me_map.get(v.get('id')) or at_me_map.get(k)))
-            for k, v in (pmr_d.get('messages') or {}).items()]
+    push_type = _lark_all().messages.PushTopicMessages if topic else P.PushMessagesRequest
+    pushed = protobuf_to_dict(push_type.FromString(payload))
+    at_me_map = pushed.get('messagesAtMe') or {}
+    threads = pushed.get('threads') or {}
+    messages = []
+    for key, value in (pushed.get('messages') or {}).items():
+        msg_id = value.get('id') or key
+        thread_id = next((ident for ident in (value.get('threadId'), value.get('rootId'), msg_id)
+                          if ident not in (None, '', '0')), msg_id)
+        thread = threads.get(thread_id) or {}
+        channel_id = thread.get('channelId') or ''
+        if topic and channel_id:
+            value = {**value, 'chatId': channel_id}
+        messages.append(message_dict(
+            {**value, 'id': msg_id},
+            at_me=bool(at_me_map.get(msg_id) or at_me_map.get(key)),
+            chat_id=channel_id,
+            thread_chat=topic,
+        ))
+    return messages
 
 
 def message_dict(v: dict, at_me: bool = False, thread_chat: bool = False, chat_id: str = '') -> dict:
@@ -343,7 +359,11 @@ def message_dict(v: dict, at_me: bool = False, thread_chat: bool = False, chat_i
     chat_type = enum_to_int(v.get('chatType', 0))
     summary, data = decode_message_content(message_type, v.get('content', b''))
     root_id = v.get('rootId') or ''
-    scope, anchor = resolve_scope(v.get('id'), message_type, chat_type, root_id, v.get('threadId') or '', thread_chat)
+    thread_id = v.get('threadId') or ''
+    # 回复有时只带 threadId；普通群根消息的 threadId 则等于自身 ID。
+    if root_id in ('', '0') and thread_id not in ('', '0', v.get('id')):
+        root_id = thread_id
+    scope, anchor = resolve_scope(v.get('id'), message_type, chat_type, root_id, thread_id, thread_chat)
     return {'msg_id': v.get('id'), 'msg_type': message_type, 'msg_type_name': MSG_TYPE_NAMES.get(message_type, str(message_type)),
             'from_id': v.get('fromId'), 'chat_id': v.get('chatId') or v.get('channelId') or str(chat_id), 'chat_type': chat_type,
             'chat_type_name': CHAT_TYPE_NAMES.get(chat_type, str(chat_type)), 'scope': scope, 'anchor': anchor, 'at_me': at_me,

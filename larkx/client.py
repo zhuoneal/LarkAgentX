@@ -1,6 +1,7 @@
 import asyncio
 import threading
 import time
+from typing import Optional
 from urllib.parse import urlencode
 import requests
 import websockets
@@ -12,6 +13,7 @@ from .proto.ids import generate_access_key, generate_long_request_id, generate_r
 CMD_PUSH_MESSAGES = 6    # 新消息推送
 CMD_BATCH_COPY = 134     # 逐条转发:只推来消息 id 和最后一条
 CMD_PUSH_SID = 6000      # 只推来 sid,完整内容要按 sid 再拉
+CMD_PUSH_TOPIC_MESSAGES = 8320  # 独立的话题消息推送
 
 
 class LarkClient:
@@ -124,10 +126,9 @@ class LarkClient:
                         sid, cmd = (packet.get('sid'), packet.get('cmd'))
                         if sid is not None:
                             await self.send_ack(ws, sid)
-                        if cmd == CMD_PUSH_MESSAGES:
-                            for msg in decoders.push_messages(packet.get('payload') or b''):
-                                if msg.get('from_id'):
-                                    asyncio.run_coroutine_threadsafe(self._dispatch(msg, on_message), self.loop)
+                        if cmd in (CMD_PUSH_MESSAGES, CMD_PUSH_TOPIC_MESSAGES):
+                            for msg in self._pushed_messages(packet):
+                                asyncio.run_coroutine_threadsafe(self._dispatch(msg, on_message), self.loop)
                         elif cmd == CMD_PUSH_SID:
                             # 服务端只推来 sid(机器人卡片等很多消息这样推),要按 sid 再拉一次
                             asyncio.run_coroutine_threadsafe(self._pull_sids(decoders.push_sids(raw), on_message), self.loop)
@@ -152,13 +153,20 @@ class LarkClient:
             return
         try:
             resp = await asyncio.to_thread(self.api, 'improto.PullPacketsBySidsRequest', {'sids': sids})
-            msgs = [m for p in ((resp or {}).get('packets') or {}).values() if int(p.get('cmd') or 0) == CMD_PUSH_MESSAGES
-                    for m in decoders.push_messages(p.get('payload') or b'') if m.get('from_id')]
+            msgs = [m for packet in ((resp or {}).get('packets') or {}).values() for m in self._pushed_messages(packet)]
         except Exception as e:
             self.log.warning(f'按 sid 拉取推送失败,这几条等补收: {e}')
             return
         for msg in msgs:
             await self._dispatch(msg, on_message)
+
+    @staticmethod
+    def _pushed_messages(packet: dict) -> list:
+        cmd = int(packet.get('cmd') or 0)
+        if cmd not in (CMD_PUSH_MESSAGES, CMD_PUSH_TOPIC_MESSAGES):
+            return []
+        return [msg for msg in decoders.push_messages(packet.get('payload') or b'', topic=cmd == CMD_PUSH_TOPIC_MESSAGES)
+                if msg.get('from_id') and msg.get('chat_id')]
 
     async def _batch_copy(self, payload: bytes, on_message):
         try:
@@ -418,3 +426,43 @@ class LarkClient:
                 except Exception:
                     pass
         return out
+
+    def pull_thread_history(self, chat_id: str, thread_id: str, count: int,
+                            before: Optional[int] = None) -> tuple[list, Optional[int]]:
+        """使用话题自己的位置分页，兼容用根消息 ID 标识的旧式回复。"""
+        meta = self.api('thread.PullThreadsByIDsRequest', {'threadIds': [thread_id]}) or {}
+        thread = (meta.get('threads') or {}).get(thread_id)
+        if thread is None:
+            replies = self.api('replies.PullRepliesReqeust', {'rootId': thread_id}) or {}
+            ids = list(dict.fromkeys(replies.get('childIds') or []))
+            end = min(len(ids), before - 1) if before is not None else len(ids)
+            start = max(0, end - count)
+            messages = self.messages_by_ids(ids[start:end]) if end > start else []
+            return self._topic_replies(messages, chat_id, thread_id, thread_id), start + 1 if start else None
+
+        if str(thread.get('channelId') or chat_id) != chat_id:
+            raise ValueError('话题不属于当前群聊')
+        last = int(thread.get('lastVisibleMessagePosition') or thread.get('lastMessagePosition') or 0)
+        first = max(1, int(thread.get('messageStartPosition') or 0))
+        end = min(last, before - 1) if before is not None else last
+        if end < first:
+            return [], None
+        start = max(first, end - count + 1)
+        response = self.api('thread.PullThreadMessagesByPositionsRequest', {
+            'threadId': thread_id, 'channelId': chat_id, 'channelType': 'CHAT_CHANNEL',
+            'onlyVisibleMessages': True, 'positions': list(range(start, end + 1)),
+        }) or {}
+        if str(response.get('channelId') or chat_id) != chat_id:
+            raise ValueError('话题不属于当前群聊')
+        messages = [decoders.message_dict(value, chat_id=chat_id)
+                    for value in (response.get('messages') or {}).values()]
+        root_id = str(thread.get('rootMessageId') or thread_id)
+        return self._topic_replies(messages, chat_id, thread_id, root_id), start if start > first else None
+
+    @staticmethod
+    def _topic_replies(messages: list, chat_id: str, thread_id: str, root_id: str) -> list:
+        # 话题位置不写入群聊 position，避免影响群聊补收和已读位置。
+        return [{**msg, 'chat_id': chat_id, 'scope': 'topic', 'anchor': thread_id,
+                 'root_id': msg.get('root_id') if msg.get('root_id') not in ('', '0', None) else root_id}
+                for msg in messages if msg.get('chat_id') in ('', chat_id, thread_id) and msg.get('msg_id')
+                and str(msg['msg_id']) != root_id]

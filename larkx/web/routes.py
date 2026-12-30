@@ -144,8 +144,9 @@ def build_router(mgr: Manager, auth_required: bool) -> APIRouter:
         return await asyncio.to_thread(mgr.send_message, account_id, chat_id, body.text, body.root_id)
 
     @r.post('/accounts/{account_id}/chats/{chat_id}/history')
-    async def pull_history(account_id: str, chat_id: str, body: HistoryIn = None):
-        return await asyncio.to_thread(mgr.pull_history, account_id, chat_id, body.count if body else 50)
+    async def pull_history(account_id: str, chat_id: str, body: HistoryIn = None) -> dict:
+        body = body or HistoryIn()
+        return await asyncio.to_thread(mgr.pull_history, account_id, chat_id, body.count, body.anchor, body.before_position)
 
     @r.put('/accounts/{account_id}/chats/{chat_id}/agent')
     async def chat_agent(account_id: str, chat_id: str, body: ChatAgentIn):

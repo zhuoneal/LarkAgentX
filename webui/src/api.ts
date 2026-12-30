@@ -63,6 +63,7 @@ export interface Chat {
 
 export interface Topic {
   anchor: string
+  root_id: string
   count: number
   last_time: number
   title: string

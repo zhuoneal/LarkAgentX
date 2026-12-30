@@ -66,6 +66,8 @@ class SendIn(BaseModel):
 
 class HistoryIn(BaseModel):
     count: int = Field(50, ge=1, le=200)
+    anchor: Optional[str] = Field(None, max_length=64, pattern=r'^[A-Za-z0-9_-]+$')
+    before_position: Optional[int] = Field(None, ge=1)
 
 
 class ChatAgentIn(BaseModel):

@@ -32,14 +32,15 @@ def message_resource_url(msg_id: str, key: str, chat_id: str, host: str=None) ->
 
 
 def extract_resource_key(msg_type: int, content_data: dict) -> str:
-    if not content_data:
+    if not isinstance(content_data, dict):
         return ''
     if msg_type == IMAGE_MESSAGE_TYPE:
         v2 = content_data.get('imageV2') or {}
         if v2.get('imageKey'):
             return v2['imageKey']
-        img = (content_data.get('image') or {}).get('origin') or {}
-        return img.get('key') or (content_data.get('image') or {}).get('imageKey', '')
+        image = content_data.get('image') or {}
+        img = image.get('origin') or {}
+        return img.get('key') or image.get('key') or image.get('imageKey', '')
     if msg_type in (3, 15, 7, 10):
         return content_data.get('key', '')
     return ''

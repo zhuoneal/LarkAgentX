@@ -11,9 +11,10 @@ import time
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Union
+from typing import Optional, Union
 
 from loguru import logger
+from requests import RequestException
 
 from .. import accounts, image_archive, memory, profile, tasks
 from ..agent import get_backend
@@ -482,11 +483,18 @@ class Manager:
         self.storage(account_id).save_sent(msg_id, chat_id, text, client.auth.user_id, root_id=root_id)
         return {'msg_id': msg_id}
 
-    def pull_history(self, account_id: str, chat_id: str, count: int = 50) -> dict:
-        """把本地最早一条之前的 count 条历史拉进消息库。在线程里调。"""
+    def pull_history(self, account_id: str, chat_id: str, count: int = 50, anchor: Optional[str] = None,
+                     before_position: Optional[int] = None) -> dict:
+        """按群聊或话题自己的位置拉取历史，在线程里运行。"""
         account_id = self.require(account_id)
-        client = self.api_client(account_id)
         st = self.storage(account_id)
+        if anchor and not st.has_topic(chat_id, anchor):
+            raise NotFound('没有这个话题')
+        client = self.api_client(account_id)
+        if anchor:
+            msgs, next_before = client.pull_thread_history(chat_id, anchor, count, before_position)
+            saved = self._save_history(account_id, chat_id, st, client, msgs)
+            return {'pulled': saved, 'at_start': next_before is None, 'next_before': next_before}
         oldest = st.oldest_position(chat_id)
         if not oldest:
             info = client.get_chat_info(chat_id) or {}
@@ -495,7 +503,11 @@ class Manager:
             return {'pulled': 0, 'at_start': True}
         start = max(1, oldest - count)
         msgs = client.pull_history(chat_id, list(range(start, oldest)))
+        return {'pulled': self._save_history(account_id, chat_id, st, client, msgs), 'at_start': start <= 1}
+
+    def _save_history(self, account_id: str, chat_id: str, st: Storage, client: LarkClient, msgs: list) -> int:
         names, chat_name, saved = {}, st.get_chat_name(chat_id) or '', 0
+        archive = image_archive.enabled(account_id, chat_id)
         for m in msgs:
             uid = str(m.get('from_id') or '')
             if uid and uid not in names:
@@ -503,7 +515,12 @@ class Manager:
             is_own = uid == str(client.auth.user_id)
             if st.save_message(m, sender_name=names.get(uid, ''), chat_name=chat_name, direction='out' if is_own else 'in'):
                 saved += 1
-        return {'pulled': saved, 'at_start': start <= 1}
+            if archive and m.get('msg_type') == IMAGE_MESSAGE_TYPE:
+                try:
+                    image_archive.save_image(account_id, client.auth, m)
+                except (RequestException, OSError, ValueError) as exc:
+                    logger.bind(account=account_id).warning(f'保存历史图片失败，会话 {chat_id}，消息 {m["msg_id"]}：{type(exc).__name__}')
+        return saved
 
     def people(self, account_id: str, query: str = '', ids=()) -> list:
         """按名字搜人(往名单里加人用),或者按 id 取名字(显示名单里已有的人)。在线程里调。"""
