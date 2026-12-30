@@ -1,6 +1,7 @@
 """web 进程里的账号运行时: 每个账号一个 Listener 任务 + 可选的一个扫码登录流程 + 一份内存日志。"""
 import asyncio
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ from ..agent.backend import BACKENDS
 from ..auth import AuthExpired, LarkAuth
 from ..client import LarkClient
 from ..listener import Listener
+from ..media import IMAGE_MESSAGE_TYPE, download_message_image
 from ..region import REGIONS, get_region
 from ..storage import Storage
 from .login import LoginFlow
@@ -611,6 +613,25 @@ class Manager:
     def topics(self, account_id: str, chat_id: str) -> list:
         account_id = self.require(account_id)
         return self.storage(account_id).topic_summaries(chat_id)
+
+    def message_image(self, account_id: str, chat_id: str, message_id: int) -> tuple[bytes, str]:
+        account_id = self.require(account_id)
+        row = self.storage(account_id).get_message(chat_id, message_id)
+        if row is None or row.msg_type != IMAGE_MESSAGE_TYPE or not row.content_data:
+            raise NotFound('没有可预览的图片')
+        try:
+            content_data = json.loads(row.content_data)
+        except json.JSONDecodeError as exc:
+            raise NotFound('没有可预览的图片') from exc
+        auth = LarkAuth(account_id)
+        if not auth.cookies:
+            raise AuthExpired('请先登录飞书账号')
+        return download_message_image(auth, {
+            'msg_id': row.msg_id,
+            'chat_id': row.chat_id,
+            'msg_type': row.msg_type,
+            'content_data': content_data,
+        })
 
     def chat_messages(self, account_id: str, chat_id: str, anchor: str = None, before: tuple = None, limit: int = 50) -> dict:
         account_id = self.require(account_id)

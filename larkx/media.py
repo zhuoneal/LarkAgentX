@@ -2,13 +2,18 @@ import mimetypes
 import os
 import re
 import zlib
+from io import BytesIO
 from pathlib import Path
 
 import requests
-from loguru import logger
+from PIL import Image, UnidentifiedImageError
+
 from .auth import LarkAuth
 from .config import load_config
 from .region import get_region
+
+IMAGE_MESSAGE_TYPE = 5  # 飞书 IMAGE 消息类型
+_BROWSER_IMAGE_FORMATS = ('JPEG', 'PNG', 'GIF', 'WEBP', 'AVIF', 'BMP', 'ICO')
 
 
 def message_resource_url(msg_id: str, key: str, chat_id: str, host: str=None) -> str:
@@ -20,7 +25,7 @@ def message_resource_url(msg_id: str, key: str, chat_id: str, host: str=None) ->
 def extract_resource_key(msg_type: int, content_data: dict) -> str:
     if not content_data:
         return ''
-    if msg_type == 5:
+    if msg_type == IMAGE_MESSAGE_TYPE:
         v2 = content_data.get('imageV2') or {}
         if v2.get('imageKey'):
             return v2['imageKey']
@@ -36,12 +41,12 @@ def download(auth: LarkAuth, url: str, out_path: str=None, max_bytes: int=200 * 
         r.raise_for_status()
         content_type = r.headers.get('content-type', '')
         if not out_path:
-            buf = b''
+            buf = bytearray()
             for chunk in r.iter_content(1 << 16):
-                buf += chunk
-                if len(buf) > max_bytes:
+                if len(buf) + len(chunk) > max_bytes:
                     raise ValueError('文件过大')
-            return (buf, content_type)
+                buf.extend(chunk)
+            return (bytes(buf), content_type)
         n = 0
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         with open(out_path, 'wb') as f:
@@ -58,8 +63,17 @@ def download_message_resource(auth: LarkAuth, msg: dict, out_path: str=None):
     if not key:
         raise ValueError('该消息没有可下载的资源')
     url = message_resource_url(msg['msg_id'], key, msg['chat_id'], host=auth.region.file_host)
-    logger.info(f'下载资源: {url}')
     return download(auth, url, out_path)
+
+
+def download_message_image(auth: LarkAuth, msg: dict) -> tuple[bytes, str]:
+    data, _ = download_message_resource(auth, msg)
+    # 只在控制台同源下返回浏览器支持的光栅图片。飞书也可能返回通用的二进制 MIME 类型。
+    try:
+        with Image.open(BytesIO(data), formats=_BROWSER_IMAGE_FORMATS) as image:
+            return data, Image.MIME[image.format]
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise ValueError('下载内容不是可预览的图片') from exc
 
 
 # ---- 上传(发图片、文件前先上传拿到 key) ----

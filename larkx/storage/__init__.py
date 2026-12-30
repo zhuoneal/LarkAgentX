@@ -1,5 +1,6 @@
 import json
 from datetime import datetime
+from typing import Optional
 from sqlalchemy import and_, create_engine, desc, exists, func, or_
 from sqlalchemy.orm import aliased, sessionmaker
 from .. import accounts
@@ -111,6 +112,10 @@ class Storage:
             return s.query(Chat).order_by(desc(Chat.updated_at)).limit(limit).all()
         finally:
             s.close()
+
+    def get_message(self, chat_id: str, message_id: int) -> Optional[Message]:
+        with self.Session() as session:
+            return session.query(Message).filter_by(chat_id=chat_id, id=message_id).one_or_none()
 
     def get_messages(self, chat_id: str, anchor: str=None, limit=50, before_ts: int=None):
         s = self.Session()

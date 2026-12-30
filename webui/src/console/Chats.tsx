@@ -66,7 +66,7 @@ export function Chats({ account: a, chatId }: { account: Account; chatId: string
         </ul>
       </aside>
       {chatId ? (
-        <Thread key={chatId} account={a} chatId={chatId} chat={current} onChanged={load} />
+        <Thread key={`${a.id}/${chatId}`} account={a} chatId={chatId} chat={current} onChanged={load} />
       ) : (
         <div className="grid place-items-center"><Empty icon={<MessagesSquare />} title="选择一个会话">在左边选一个会话查看聊天记录。</Empty></div>
       )}
@@ -78,6 +78,33 @@ const sameBlock = (a: Message | undefined, b: Message) =>
   !!a && a.direction === b.direction && a.sender_id === b.sender_id && a.agent === b.agent && b.time - a.time < 300 && fmtDay(a.time) === fmtDay(b.time)
 
 const isMedia = (m: Message) => !m.content || (m.type !== 'TEXT' && m.type !== 'POST' && /^\[/.test(m.content))
+
+function ChatImage({ src }: { src: string }) {
+  const [failed, setFailed] = useState(false)
+
+  if (failed) {
+    return <span className="rounded-md bg-fill-2 px-3 py-2 text-small text-fg-3">图片加载失败</span>
+  }
+
+  return (
+    <a
+      href={src}
+      target="_blank"
+      rel="noopener noreferrer"
+      aria-label="在新标签页查看原图"
+      className="block w-56 max-w-full overflow-hidden rounded-md bg-fill-2 ring-1 ring-line-1 outline-offset-2"
+    >
+      <img
+        src={src}
+        loading="lazy"
+        decoding="async"
+        alt=""
+        onError={() => setFailed(true)}
+        className="aspect-[4/3] w-full object-contain"
+      />
+    </a>
+  )
+}
 
 function byTime(x: Message, y: Message) {
   return x.time - y.time || x.id - y.id
@@ -255,11 +282,15 @@ function Thread({ account: a, chatId, chat, onChanged }: { account: Account; cha
                   <div className={cn('flex max-w-[78%] min-w-0 flex-col', out && 'items-end')}>
                     {!grouped && !out && <span className="mb-1 text-caption text-fg-3">{m.sender}</span>}
                     {!grouped && out && m.agent && <span className="mb-1 text-caption text-fg-3">Agent</span>}
-                    <Tip label={fmtTime(m.time)}>
-                      <div className={cn('rounded-md px-3 py-2 text-body break-words whitespace-pre-wrap', out ? 'bg-accent-soft' : 'bg-fill-2', isMedia(m) && 'text-fg-3 italic')}>
-                        {m.content || typeLabel(m.type)}
-                      </div>
-                    </Tip>
+                    {m.type === 'IMAGE' && a.has_credentials ? (
+                      <ChatImage src={`/api${base}/messages/${m.id}/image`} />
+                    ) : (
+                      <Tip label={fmtTime(m.time)}>
+                        <div className={cn('rounded-md px-3 py-2 text-body break-words whitespace-pre-wrap', out ? 'bg-accent-soft' : 'bg-fill-2', isMedia(m) && 'text-fg-3 italic')}>
+                          {m.content || typeLabel(m.type)}
+                        </div>
+                      </Tip>
+                    )}
                   </div>
                 </div>
               </div>

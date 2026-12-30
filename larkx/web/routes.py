@@ -2,8 +2,9 @@ import asyncio
 import re
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
+from requests import RequestException
 
 from ..auth import AuthExpired
 from .manager import Manager, NotFound
@@ -119,6 +120,18 @@ def build_router(mgr: Manager, auth_required: bool) -> APIRouter:
     async def chat_messages(account_id: str, chat_id: str, anchor: Optional[str] = None,
                             before: Optional[str] = Query(None, pattern=r'^\d+_\d+$'), limit: int = Query(50, ge=1, le=200)):
         return mgr.chat_messages(account_id, chat_id, anchor=anchor, before=_parse_cursor(before), limit=limit)
+
+    @r.get('/accounts/{account_id}/chats/{chat_id}/messages/{message_id}/image')
+    async def message_image(account_id: str, chat_id: str, message_id: int) -> Response:
+        try:
+            data, content_type = await asyncio.to_thread(mgr.message_image, account_id, chat_id, message_id)
+        except RequestException as exc:
+            raise HTTPException(status_code=502, detail='暂时无法从飞书获取图片') from exc
+        return Response(data, media_type=content_type, headers={
+            'Cache-Control': 'private, no-store',
+            'Cross-Origin-Resource-Policy': 'same-origin',
+            'X-Content-Type-Options': 'nosniff',
+        })
 
     @r.post('/accounts/{account_id}/chats/{chat_id}/messages')
     async def send_message(account_id: str, chat_id: str, body: SendIn):
