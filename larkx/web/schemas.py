@@ -72,6 +72,10 @@ class ChatAgentIn(BaseModel):
     enabled: bool
 
 
+class ChatImageArchiveIn(BaseModel):
+    enabled: bool
+
+
 class ResetIn(BaseModel):
     anchor: str = Field('', max_length=64)
 

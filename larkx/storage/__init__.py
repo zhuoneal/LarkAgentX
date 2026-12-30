@@ -117,6 +117,17 @@ class Storage:
         with self.Session() as session:
             return session.query(Message).filter_by(chat_id=chat_id, id=message_id).one_or_none()
 
+    def get_chat_type(self, chat_id: str) -> Optional[int]:
+        with self.Session() as session:
+            chat = session.get(Chat, chat_id)
+            if chat is None:
+                return None
+            if chat.chat_type:
+                return chat.chat_type
+            # 本地发送先入库时还不知道会话类型，回显消息中才有。
+            return (session.query(Message.chat_type).filter(Message.chat_id == chat_id, Message.chat_type != 0)
+                    .order_by(desc(Message.id)).limit(1).scalar())
+
     def get_messages(self, chat_id: str, anchor: str=None, limit=50, before_ts: int=None):
         s = self.Session()
         try:

@@ -58,6 +58,7 @@ export interface Chat {
   peer_id: string
   avatar: string
   agent_enabled: boolean
+  image_archive_enabled: boolean
 }
 
 export interface Topic {

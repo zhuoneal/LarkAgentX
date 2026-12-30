@@ -1,14 +1,15 @@
 import asyncio
 import re
+from pathlib import Path
 from typing import Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
 from requests import RequestException
 
 from ..auth import AuthExpired
 from .manager import Manager, NotFound
-from .schemas import AccountCreate, AddAccount, ChatAgentIn, CookieLogin, HistoryIn, LoginStart, MemoryIn, ResetIn, SendIn, SettingsIn
+from .schemas import AccountCreate, AddAccount, ChatAgentIn, ChatImageArchiveIn, CookieLogin, HistoryIn, LoginStart, MemoryIn, ResetIn, SendIn, SettingsIn
 
 _CURSOR = re.compile(r'^(\d+)_(\d+)$')
 _IDENT = r'^[A-Za-z0-9_-]{1,64}$'
@@ -127,11 +128,16 @@ def build_router(mgr: Manager, auth_required: bool) -> APIRouter:
             data, content_type = await asyncio.to_thread(mgr.message_image, account_id, chat_id, message_id)
         except RequestException as exc:
             raise HTTPException(status_code=502, detail='暂时无法从飞书获取图片') from exc
-        return Response(data, media_type=content_type, headers={
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail='无法读写开发机上的图片文件') from exc
+        headers = {
             'Cache-Control': 'private, no-store',
             'Cross-Origin-Resource-Policy': 'same-origin',
             'X-Content-Type-Options': 'nosniff',
-        })
+        }
+        if isinstance(data, Path):
+            return FileResponse(data, media_type=content_type, headers=headers)
+        return Response(data, media_type=content_type, headers=headers)
 
     @r.post('/accounts/{account_id}/chats/{chat_id}/messages')
     async def send_message(account_id: str, chat_id: str, body: SendIn):
@@ -144,6 +150,10 @@ def build_router(mgr: Manager, auth_required: bool) -> APIRouter:
     @r.put('/accounts/{account_id}/chats/{chat_id}/agent')
     async def chat_agent(account_id: str, chat_id: str, body: ChatAgentIn):
         return mgr.set_chat_agent(account_id, chat_id, body.enabled)
+
+    @r.put('/accounts/{account_id}/chats/{chat_id}/image-archive')
+    async def chat_image_archive(account_id: str, chat_id: str, body: ChatImageArchiveIn) -> dict:
+        return mgr.set_chat_image_archive(account_id, chat_id, body.enabled)
 
     @r.post('/accounts/{account_id}/chats/{chat_id}/reset')
     async def chat_reset(account_id: str, chat_id: str, body: ResetIn = None):

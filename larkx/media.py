@@ -4,16 +4,25 @@ import re
 import zlib
 from io import BytesIO
 from pathlib import Path
+from typing import Union
 
 import requests
-from PIL import Image, UnidentifiedImageError
+from PIL import Image
 
 from .auth import LarkAuth
 from .config import load_config
 from .region import get_region
 
 IMAGE_MESSAGE_TYPE = 5  # 飞书 IMAGE 消息类型
-_BROWSER_IMAGE_FORMATS = ('JPEG', 'PNG', 'GIF', 'WEBP', 'AVIF', 'BMP', 'ICO')
+IMAGE_FORMATS = {
+    'JPEG': ('.jpg', 'image/jpeg'),
+    'PNG': ('.png', 'image/png'),
+    'GIF': ('.gif', 'image/gif'),
+    'WEBP': ('.webp', 'image/webp'),
+    'AVIF': ('.avif', 'image/avif'),
+    'BMP': ('.bmp', 'image/bmp'),
+    'ICO': ('.ico', 'image/x-icon'),
+}
 
 
 def message_resource_url(msg_id: str, key: str, chat_id: str, host: str=None) -> str:
@@ -68,11 +77,18 @@ def download_message_resource(auth: LarkAuth, msg: dict, out_path: str=None):
 
 def download_message_image(auth: LarkAuth, msg: dict) -> tuple[bytes, str]:
     data, _ = download_message_resource(auth, msg)
+    _, content_type = image_format(BytesIO(data))
+    return data, content_type
+
+
+def image_format(source: Union[Path, BytesIO]) -> tuple[str, str]:
     # 只在控制台同源下返回浏览器支持的光栅图片。飞书也可能返回通用的二进制 MIME 类型。
     try:
-        with Image.open(BytesIO(data), formats=_BROWSER_IMAGE_FORMATS) as image:
-            return data, Image.MIME[image.format]
-    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        with Image.open(source, formats=tuple(IMAGE_FORMATS)) as image:
+            ext, content_type = IMAGE_FORMATS[image.format]
+            image.verify()
+            return ext, content_type
+    except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
         raise ValueError('下载内容不是可预览的图片') from exc
 
 

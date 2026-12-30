@@ -10,13 +10,15 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from loguru import logger
+from requests import RequestException
 
-from . import accounts, memory, tasks
+from . import accounts, image_archive, memory, tasks
 from .agent import AgentDispatcher, get_backend
 from .agent.dispatcher import is_stale
 from .auth import AuthExpired, LarkAuth
 from .client import LarkClient
 from .locks import FileLock
+from .media import IMAGE_MESSAGE_TYPE
 from .storage import Storage
 
 
@@ -204,6 +206,11 @@ class Listener:
                     await asyncio.to_thread(client.mark_read, chat_id, msg['position'], [msg['msg_id']])
                 if self.dispatcher and not stale:
                     await self.dispatcher.submit(msg, chat_name=chat_name, sender_name=sender_name, my_user_id=auth.user_id, self_chat=typed_in_self_chat)
+            if msg.get('msg_type') == IMAGE_MESSAGE_TYPE and image_archive.enabled(self.account_id, chat_id):
+                try:
+                    await asyncio.to_thread(image_archive.save_image, self.account_id, auth, msg)
+                except (RequestException, OSError, ValueError) as exc:
+                    log.warning(f'保存图片失败，会话 {chat_id}，消息 {msg["msg_id"]}：{type(exc).__name__}')
             return saved
 
         self._on_message, self._auth = on_message, auth

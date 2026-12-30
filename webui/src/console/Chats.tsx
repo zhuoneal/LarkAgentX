@@ -118,6 +118,7 @@ function Thread({ account: a, chatId, chat, onChanged }: { account: Account; cha
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
   const [pulling, setPulling] = useState(false)
+  const [savingArchive, setSavingArchive] = useState(false)
   const box = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
   const keepFrom = useRef<number | null>(null)
@@ -215,6 +216,15 @@ function Thread({ account: a, chatId, chat, onChanged }: { account: Account; cha
     await api('PUT', `${base}/agent`, { enabled })
     onChanged()
   })
+  const toggleArchive = (enabled: boolean) => attempt(async () => {
+    setSavingArchive(true)
+    try {
+      await api('PUT', `${base}/image-archive`, { enabled })
+      await onChanged()
+    } finally {
+      setSavingArchive(false)
+    }
+  })
 
   const chips: { v: string | null; label: string }[] = topics.length
     ? [{ v: null, label: '全部' }, { v: '', label: '主会话' }, ...topics.map((t) => ({ v: t.anchor, label: `${t.title || t.anchor.slice(0, 6)} · ${t.count}` }))]
@@ -227,7 +237,18 @@ function Thread({ account: a, chatId, chat, onChanged }: { account: Account; cha
         <Avatar src={chat?.avatar} name={name} size="md" />
         <h2 className="min-w-0 truncate text-body font-medium">{name}</h2>
         <Tag>{CHAT_TYPE[chat?.chat_type ?? 0] ?? '会话'}</Tag>
-        <div className="ml-auto flex items-center gap-1">
+        <div className="ml-auto flex flex-wrap items-center gap-x-1 gap-y-2">
+          {(chat?.chat_type === 2 || chat?.chat_type === 3) && (
+            <label className="mr-2 flex cursor-pointer items-center gap-2 text-small text-fg-2">
+              自动保存原图
+              <Switch
+                checked={chat.image_archive_enabled ?? false}
+                disabled={savingArchive}
+                onChange={toggleArchive}
+                label="自动保存原图"
+              />
+            </label>
+          )}
           <label className="mr-2 flex cursor-pointer items-center gap-2 text-small text-fg-2">
             Agent
             <Switch checked={chat?.agent_enabled ?? true} onChange={toggleAgent} label="这个会话启用 agent" />
@@ -282,7 +303,7 @@ function Thread({ account: a, chatId, chat, onChanged }: { account: Account; cha
                   <div className={cn('flex max-w-[78%] min-w-0 flex-col', out && 'items-end')}>
                     {!grouped && !out && <span className="mb-1 text-caption text-fg-3">{m.sender}</span>}
                     {!grouped && out && m.agent && <span className="mb-1 text-caption text-fg-3">Agent</span>}
-                    {m.type === 'IMAGE' && a.has_credentials ? (
+                    {m.type === 'IMAGE' ? (
                       <ChatImage src={`/api${base}/messages/${m.id}/image`} />
                     ) : (
                       <Tip label={fmtTime(m.time)}>

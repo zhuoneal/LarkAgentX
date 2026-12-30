@@ -10,10 +10,12 @@ import threading
 import time
 from collections import deque
 from datetime import datetime
+from pathlib import Path
+from typing import Union
 
 from loguru import logger
 
-from .. import accounts, memory, profile, tasks
+from .. import accounts, image_archive, memory, profile, tasks
 from ..agent import get_backend
 from ..agent.backend import BACKENDS
 from ..auth import AuthExpired, LarkAuth
@@ -284,6 +286,14 @@ class Manager:
         accounts.update_meta(account_id, settings=settings)
         self._apply_running(account_id)
         return {'agent_enabled': enabled}
+
+    def set_chat_image_archive(self, account_id: str, chat_id: str, enabled: bool) -> dict:
+        account_id = self.require(account_id)
+        chat_type = self.storage(account_id).get_chat_type(chat_id)
+        if chat_type not in (2, 3):  # 普通群聊和话题群
+            raise NotFound('没有这个群聊')
+        image_archive.set_enabled(account_id, chat_id, enabled)
+        return {'image_archive_enabled': enabled}
 
     def _session_key(self, cfg: dict, chat_id: str, anchor: str) -> str:
         scope = cfg['context_scope']
@@ -608,16 +618,22 @@ class Manager:
             kind, ident = ('user', c['peer_id']) if c['chat_type'] == 1 and c['peer_id'] else ('chat', c['chat_id'])
             c['avatar'] = f'/api/accounts/{account_id}/avatars/{kind}/{ident}'
             c['agent_enabled'] = self._agent_enabled(triggers, c['chat_id'])
+            c['image_archive_enabled'] = image_archive.enabled(account_id, c['chat_id'])
         return out
 
     def topics(self, account_id: str, chat_id: str) -> list:
         account_id = self.require(account_id)
         return self.storage(account_id).topic_summaries(chat_id)
 
-    def message_image(self, account_id: str, chat_id: str, message_id: int) -> tuple[bytes, str]:
+    def message_image(self, account_id: str, chat_id: str, message_id: int) -> tuple[Union[Path, bytes], str]:
         account_id = self.require(account_id)
         row = self.storage(account_id).get_message(chat_id, message_id)
-        if row is None or row.msg_type != IMAGE_MESSAGE_TYPE or not row.content_data:
+        if row is None or row.msg_type != IMAGE_MESSAGE_TYPE:
+            raise NotFound('没有可预览的图片')
+        saved = image_archive.find_image(account_id, chat_id, row.msg_id)
+        if saved is not None:
+            return saved
+        if not row.content_data:
             raise NotFound('没有可预览的图片')
         try:
             content_data = json.loads(row.content_data)
@@ -626,12 +642,15 @@ class Manager:
         auth = LarkAuth(account_id)
         if not auth.cookies:
             raise AuthExpired('请先登录飞书账号')
-        return download_message_image(auth, {
+        msg = {
             'msg_id': row.msg_id,
             'chat_id': row.chat_id,
             'msg_type': row.msg_type,
             'content_data': content_data,
-        })
+        }
+        if image_archive.enabled(account_id, chat_id):
+            return image_archive.save_image(account_id, auth, msg)
+        return download_message_image(auth, msg)
 
     def chat_messages(self, account_id: str, chat_id: str, anchor: str = None, before: tuple = None, limit: int = 50) -> dict:
         account_id = self.require(account_id)
