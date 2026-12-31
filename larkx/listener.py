@@ -296,7 +296,8 @@ class Listener:
             await asyncio.gather(socket, scope_change, return_exceptions=True)
 
     # ---- 后台:补收、定时任务、每日回顾(都跑在 client.loop 上,和 dispatcher 同一个循环) ----
-    TICK = 10
+    TICK = 10                  # 常规后台检查间隔，单位为秒
+    GROUP_POLL_INTERVAL = 5   # 指定群聊的主会话轮询间隔，单位为秒
     CATCHUP_EVERY = 900        # 兜底:每 15 分钟核对一次,补上长连接漏推的
     CATCHUP_MAX = 500          # 每轮最多补拉多少条
     CATCHUP_PER_CHAT = 200     # 每个会话最多补最近这么多条
@@ -305,7 +306,7 @@ class Listener:
     TOPIC_CANDIDATES = 20      # 每个群每轮检查最近的 20 个话题或可能开启话题的根消息
     TOPIC_MESSAGES = 50        # 每次最多补收一个话题的 50 条回复
 
-    async def _background_loop(self):
+    async def _background_loop(self) -> None:
         if self.dispatcher:
             try:
                 await self.dispatcher.restore()
@@ -313,10 +314,11 @@ class Listener:
                 self.log.warning(f'恢复上次没处理完的消息失败: {e}')
         last_check = time.time()
         last_topic_check = 0
+        last_maintenance = time.monotonic()
         while True:
-            await asyncio.sleep(self.TICK)
+            await asyncio.sleep(self.GROUP_POLL_INTERVAL if self._selected_chats() else self.TICK)
             try:
-                interval = self.CATCHUP_EVERY if self._selected_chats() is None else self.TICK
+                interval = self.CATCHUP_EVERY if self._selected_chats() is None else self.GROUP_POLL_INTERVAL
                 if self._catchup_from is not None and self.state == 'running':
                     since, self._catchup_from = self._catchup_from, None
                     await self._catch_up(since)
@@ -328,7 +330,9 @@ class Listener:
                 if selected and self.state == 'running' and time.time() - last_topic_check >= self.TOPIC_CHECK_EVERY:
                     await self._catch_up_topics(selected)
                     last_topic_check = time.time()
-                if self.dispatcher:
+                maintenance_time = time.monotonic()
+                if self.dispatcher and maintenance_time - last_maintenance >= self.TICK:
+                    last_maintenance = maintenance_time
                     await self._run_due_tasks()
                     await self._maybe_review()
             except asyncio.CancelledError:
