@@ -8,6 +8,7 @@ import tempfile
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Optional
 
 from loguru import logger
 from requests import RequestException
@@ -64,6 +65,9 @@ class Listener:
         self.locks = []
         self._background = None      # 定时任务、每日回顾、补收(跑在 client.loop 上)
         self._catchup_from = None    # 需要补收时,从这个时间点之后有动静的会话开始核对
+        self._run_loop = None
+        self._scope_changed = None
+        self._topic_positions = {}
 
     @property
     def active(self) -> bool:
@@ -72,14 +76,28 @@ class Listener:
     def stats(self) -> dict:
         return self.dispatcher.stats() if self.dispatcher else {'busy': 0, 'queued': 0}
 
+    def _selected_chats(self) -> Optional[frozenset[str]]:
+        chat_ids = self.cfg.get('listen_chats')
+        return None if chat_ids is None else frozenset(str(chat_id) for chat_id in chat_ids)
+
+    def _listens_to(self, chat_id: str, chat_type: int = 0) -> bool:
+        selected = self._selected_chats()
+        return selected is None or (str(chat_id) in selected and chat_type != 1)
+
     def _set(self, state: str, error: str=''):
         self.state, self.error = state, error
 
-    def apply_settings(self, new: dict):
+    def apply_settings(self, new: dict) -> None:
         """运行中热更新设置。dispatcher / backend / on_message 共用同一个 cfg 字典,
         只做 update(不 clear),别的线程读到的永远是完整配置;换后端则替换 dispatcher.backend。"""
         old_backend = self.cfg.get('agent_backend')
+        old_chats = self._selected_chats()
         self.cfg.update(new)
+        selected = self._selected_chats()
+        if self.client and selected != old_chats:
+            self.client.account_push_enabled = selected is None
+            self._catchup_from = time.time()
+            self._run_loop.call_soon_threadsafe(self._scope_changed.set)
         if self.dispatcher and new.get('agent_backend') != old_backend:
             self.dispatcher.backend = get_backend(storage=self.storage, cfg=self.cfg, account_id=self.account_id)
         self.log.info('设置已热更新' + (f',agent 后端 {old_backend} -> {new.get("agent_backend")}' if new.get('agent_backend') != old_backend else ''))
@@ -130,6 +148,8 @@ class Listener:
         return asyncio.run_coroutine_threadsafe(self._run_review(), self.client.loop).result(timeout=30)
 
     async def _run(self, auth: LarkAuth=None):
+        self._run_loop = asyncio.get_running_loop()
+        self._scope_changed = asyncio.Event()
         lock = AccountLock(self.account_id)
         if not lock.acquire():
             raise ListenerError('该账号已在其他进程中运行（lark listen 或 lark web），同时运行会重复回复。请先停止另一处。')
@@ -137,6 +157,7 @@ class Listener:
         if auth is None:
             auth = LarkAuth(self.account_id)
         self.client = client = await asyncio.to_thread(LarkClient, auth)
+        client.account_push_enabled = self._selected_chats() is None
         self.storage = st = Storage(account_id=self.account_id)
         if self.agent and (not auth.user_id):
             await asyncio.to_thread(auth._fetch_profile)
@@ -169,10 +190,14 @@ class Listener:
             """返回这条是不是第一次入库。catchup: 补收回来的,发送时间太久的只入库不交给 agent。"""
             chat_id = msg['chat_id']
             chat_type = msg.get('chat_type', 0)
+            if not self._listens_to(chat_id, chat_type):
+                return False
             is_own = str(msg['from_id']) == str(auth.user_id)
             sender_key = (msg['from_id'], chat_id)
             if sender_key not in name_cache:
                 name_cache[sender_key] = await asyncio.to_thread(client.get_user_name, msg['from_id'], chat_id)
+            if not self._listens_to(chat_id, chat_type):
+                return False
             sender_name = name_cache.get(sender_key) or ''
             if chat_id not in name_cache:
                 if chat_type in (2, 3):
@@ -190,6 +215,8 @@ class Listener:
                     # 这一步挡的是死循环: agent 在这个会话里回复,回显回来不能再交给 agent
                     await asyncio.sleep(self.SELF_ECHO_WAIT)
                     typed_in_self_chat = not st.message_exists(msg['msg_id'], chat_id)
+            if not self._listens_to(chat_id, chat_type):
+                return False
             saved = st.save_message(msg, sender_name=sender_name, chat_name=chat_name,
                                     direction='out' if is_own else 'in')
             if saved:
@@ -202,11 +229,13 @@ class Listener:
                 log.info(line)
                 # 补收回来的旧消息只入库: 不标已读(对方会看到已读回执),也不交给 agent
                 stale = catchup and is_stale(msg)
-                if cfg.get('mark_read') and not is_own and msg.get('position') and not stale:
+                if (cfg.get('mark_read') and not is_own and msg.get('position') and not stale
+                        and self._listens_to(chat_id, chat_type)):
                     await asyncio.to_thread(client.mark_read, chat_id, msg['position'], [msg['msg_id']])
-                if self.dispatcher and not stale:
+                if self.dispatcher and not stale and self._listens_to(chat_id, chat_type):
                     await self.dispatcher.submit(msg, chat_name=chat_name, sender_name=sender_name, my_user_id=auth.user_id, self_chat=typed_in_self_chat)
-            if msg.get('msg_type') == IMAGE_MESSAGE_TYPE and image_archive.enabled(self.account_id, chat_id):
+            if (msg.get('msg_type') == IMAGE_MESSAGE_TYPE and self._listens_to(chat_id, chat_type)
+                    and image_archive.enabled(self.account_id, chat_id)):
                 try:
                     await asyncio.to_thread(image_archive.save_image, self.account_id, auth, msg)
                 except (RequestException, OSError, ValueError) as exc:
@@ -215,8 +244,9 @@ class Listener:
 
         self._on_message, self._auth = on_message, auth
         # 上次停止前最后一条消息之后的都要补收一遍(最多往前 1 天);库里还没有消息的新账号不补
-        last = st.latest_message_time()
-        self._catchup_from = max(last, time.time() - 86400) if last else None
+        selected = self._selected_chats()
+        last = st.latest_message_time(selected)
+        self._catchup_from = max(last, time.time() - 86400) if last else (time.time() if selected else None)
         client._ensure_loop()
         self._background = asyncio.run_coroutine_threadsafe(self._background_loop(), client.loop)
         down_at = None
@@ -227,10 +257,17 @@ class Listener:
                 self._catchup_from = down_at
 
         while True:
+            self._scope_changed.clear()
+            if self._selected_chats() is not None:
+                self._set('running')
+                await self._scope_changed.wait()
+                down_at = None
+                continue
             self._set('connecting' if self.state != 'reconnecting' else 'reconnecting', self.error)
             reason = ''
             try:
-                await client.connect_websocket(on_message, on_connected=connected)
+                if not await self._connect_until_scope_changes(client, on_message, connected):
+                    continue
                 reason, wait = 'WS 被服务端关闭', self.CLOSED_WAIT
             except AuthExpired:
                 raise
@@ -239,7 +276,24 @@ class Listener:
             down_at = down_at if self.state == 'reconnecting' else time.time()
             self._set('reconnecting', reason)
             log.warning(f'{reason},{wait}s 后重连')
-            await asyncio.sleep(wait)
+            try:
+                await asyncio.wait_for(self._scope_changed.wait(), timeout=wait)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _connect_until_scope_changes(self, client: LarkClient, on_message, connected) -> bool:
+        socket = asyncio.create_task(client.connect_websocket(on_message, on_connected=connected))
+        scope_change = asyncio.create_task(self._scope_changed.wait())
+        try:
+            done, _ = await asyncio.wait((socket, scope_change), return_when=asyncio.FIRST_COMPLETED)
+            if scope_change in done:
+                return False
+            await socket
+            return True
+        finally:
+            socket.cancel()
+            scope_change.cancel()
+            await asyncio.gather(socket, scope_change, return_exceptions=True)
 
     # ---- 后台:补收、定时任务、每日回顾(都跑在 client.loop 上,和 dispatcher 同一个循环) ----
     TICK = 10
@@ -247,6 +301,9 @@ class Listener:
     CATCHUP_MAX = 500          # 每轮最多补拉多少条
     CATCHUP_PER_CHAT = 200     # 每个会话最多补最近这么多条
     CATCHUP_SLACK = 300        # 本机和服务端的时钟可能差一点,定起点时往前多留 5 分钟
+    TOPIC_CHECK_EVERY = 60     # 指定群聊时，每分钟检查一次最近话题
+    TOPIC_CANDIDATES = 20      # 每个群每轮检查最近的 20 个话题或可能开启话题的根消息
+    TOPIC_MESSAGES = 50        # 每次最多补收一个话题的 50 条回复
 
     async def _background_loop(self):
         if self.dispatcher:
@@ -255,16 +312,22 @@ class Listener:
             except Exception as e:
                 self.log.warning(f'恢复上次没处理完的消息失败: {e}')
         last_check = time.time()
+        last_topic_check = 0
         while True:
             await asyncio.sleep(self.TICK)
             try:
+                interval = self.CATCHUP_EVERY if self._selected_chats() is None else self.TICK
                 if self._catchup_from is not None and self.state == 'running':
                     since, self._catchup_from = self._catchup_from, None
                     await self._catch_up(since)
                     last_check = time.time()
-                elif time.time() - last_check >= self.CATCHUP_EVERY and self.state == 'running':
+                elif time.time() - last_check >= interval and self.state == 'running':
                     await self._catch_up(last_check - 60)
                     last_check = time.time()
+                selected = self._selected_chats()
+                if selected and self.state == 'running' and time.time() - last_topic_check >= self.TOPIC_CHECK_EVERY:
+                    await self._catch_up_topics(selected)
+                    last_topic_check = time.time()
                 if self.dispatcher:
                     await self._run_due_tasks()
                     await self._maybe_review()
@@ -273,14 +336,16 @@ class Listener:
             except Exception as e:
                 self.log.warning(f'后台任务出错: {e}')
 
-    async def _catch_up(self, since: float):
+    async def _catch_up(self, since: float) -> None:
         """核对 since 之后有更新的会话,把 WS 没推到的消息拉回来入库(太久以前的只入库不回复)。
         每个会话从 since 之前本地最后一条往后数,只拉本地缺的 position。"""
         st, client = self.storage, self.client
-        chats = await asyncio.to_thread(client.feed_chats, since - 60)
+        selected = self._selected_chats()
+        chats = await asyncio.to_thread(client.feed_chats, since - 60) if selected is None else sorted(selected)
+        chats = [chat_id for chat_id in chats if self._listens_to(chat_id)]
         if not chats:
             return
-        latest = await asyncio.to_thread(client.last_positions, chats)
+        latest = await asyncio.to_thread(client.last_positions, chats, groups_only=selected is not None)
         todo = []
         for chat_id, server_pos in latest.items():
             base, have = st.catchup_range(chat_id, since - self.CATCHUP_SLACK)
@@ -293,6 +358,8 @@ class Listener:
         for chat_id, missing in sorted(todo, key=lambda t: len(t[1])):
             missing = missing[-budget:]
             for i in range(0, len(missing), 50):
+                if not self._listens_to(chat_id):
+                    break
                 msgs = await asyncio.to_thread(client.pull_history, chat_id, missing[i:i + 50])
                 for m in msgs:
                     if m.get('from_id') and await self._on_message(m, catchup=True):
@@ -301,7 +368,38 @@ class Listener:
             if budget <= 0:
                 break
         if got:
-            self.log.info(f'补收到 {got} 条长连接没推送的消息')
+            self.log.info(f'从指定群拉取了 {got} 条消息' if selected is not None else f'补收到 {got} 条长连接没推送的消息')
+
+    async def _catch_up_topics(self, selected: frozenset[str]) -> None:
+        """只查询当前选中群中已遇到的根消息，使用独立话题位置避免影响群聊已读位置。"""
+        client, st = self.client, self.storage
+        self._topic_positions = {chat: positions for chat, positions in self._topic_positions.items() if chat in selected}
+        for chat_id in sorted(selected):
+            if self._selected_chats() != selected:
+                return
+            if st.get_chat_type(chat_id) not in (2, 3):  # 本地消息确认过群聊类型
+                continue
+            ids = st.recent_topic_candidates(chat_id, self.TOPIC_CANDIDATES)
+            threads = await asyncio.to_thread(client.get_threads_info, ids)
+            previous = self._topic_positions.get(chat_id, {})
+            checkpoints = {}
+            for thread_id, thread in threads.items():
+                if self._selected_chats() != selected:
+                    return
+                if str(thread.get('channelId') or chat_id) != chat_id:
+                    continue
+                last = int(thread.get('lastVisibleMessagePosition') or thread.get('lastMessagePosition') or 0)
+                after = previous.get(thread_id, 0)
+                if last > after:
+                    messages, _ = await asyncio.to_thread(
+                        client.pull_thread_history, chat_id, thread_id, self.TOPIC_MESSAGES,
+                        thread=thread, after_position=after,
+                    )
+                    for msg in messages:
+                        if msg.get('from_id'):
+                            await self._on_message(msg, catchup=True)
+                checkpoints[thread_id] = last
+            self._topic_positions[chat_id] = checkpoints
 
     async def _run_due_tasks(self):
         now = datetime.now()
@@ -334,7 +432,7 @@ class Listener:
             await self._run_review()
 
     async def _run_review(self) -> str:
-        transcript = memory.review_transcript(self.storage, int(time.time()) - 86400, self._auth.user_id)
+        transcript = memory.review_transcript(self.storage, int(time.time()) - 86400, self._auth.user_id, self._selected_chats())
         if not transcript:
             self.log.info('每日回顾: 最近 24 小时没有聊天,跳过')
             return 'empty'

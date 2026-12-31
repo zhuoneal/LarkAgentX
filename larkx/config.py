@@ -23,6 +23,7 @@ DEFAULTS = {
     "agent_timeout": 7200,
     "system_prompt": "",
     "mark_read": True,
+    "listen_chats": None,  # None 监听全部会话；空列表暂停接收
     "reply_in_topic": True,
     "reply_mode": "direct",
     "reply_signature": "",
@@ -46,7 +47,8 @@ DEFAULTS = {
 
 # 可以按账号覆盖(web 里设置)的配置项
 SETTING_KEYS = ("agent_backend", "agent_model", "workdir", "agent_timeout", "system_prompt", "context_scope", "mark_read", "reply_in_topic",
-                "reply_mode", "reply_signature", "ack_reaction", "deny_reply", "memory_enabled", "memory_review_at", "triggers")
+                "reply_mode", "reply_signature", "ack_reaction", "deny_reply", "memory_enabled", "memory_review_at", "triggers",
+                "listen_chats")
 
 TRIGGER_ENV = {
     "prefix": "LARKX_TRIGGER_PREFIX",
@@ -87,7 +89,7 @@ def load_config(overrides: dict = None) -> dict:
     """默认值 < 环境变量/.env < overrides(账号在 web 里保存的设置)。"""
     cfg = dict(DEFAULTS)
     for key in cfg:
-        if key == "triggers":
+        if key in ("triggers", "listen_chats"):
             continue
         v = os.environ.get("LARKX_" + key.upper())
         if v:

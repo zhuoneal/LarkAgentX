@@ -490,12 +490,15 @@ def cmd_download(args):
     return 0
 
 
-def _print_banner(args, auth, cfg):
+def _print_banner(args, auth, cfg) -> None:
     t = cfg.get('triggers') or {}
     st = Storage(account_id=args.account)
     print('─' * 56, flush=True)
     print(f"LarkAgentX 启动  account={auth.account_id}  region={auth.region.name}  user={auth.user_id}  device={auth.device_id[:12]}…", flush=True)
     print(f"  存储: {st.url}", flush=True)
+    listen_chats = cfg.get('listen_chats')
+    scope = '全部会话' if listen_chats is None else ', '.join(listen_chats) or '未选择群聊'
+    print(f'  监听范围: {scope}', flush=True)
     st.close()
     backend = cfg['agent_backend']
     print(f"  上下文边界: {cfg['context_scope']}  agent后端: {backend}{'  (已启用)' if args.agent else '  (未启用,仅入库)'}", flush=True)
@@ -503,12 +506,17 @@ def _print_banner(args, auth, cfg):
     print('─' * 56, flush=True)
 
 
-def cmd_listen(args):
+def cmd_listen(args) -> int:
+    if args.chat and any(not re.fullmatch(r'[0-9]{1,32}', chat_id) for chat_id in args.chat):
+        print('--chat 需要飞书群 ID', file=sys.stderr)
+        return 1
     try:
         while True:
             try:
                 auth = _interactive_login(args.account)
                 cfg = accounts.get_settings(args.account)
+                if args.chat:
+                    cfg['listen_chats'] = list(dict.fromkeys(args.chat))
                 _print_banner(args, auth, cfg)
                 listener = Listener(args.account, agent=args.agent, cfg=cfg)
                 return asyncio.run(listener.run(auth))
@@ -643,6 +651,7 @@ def main():
     p.add_argument('-o', '--out', required=True, help='保存路径')
     p.set_defaults(fn=cmd_download)
     p = sub.add_parser('listen', parents=[acct], help='常驻接收消息')
+    p.add_argument('--chat', action='append', metavar='CHAT_ID', help='只监听此群，可重复指定')
     p.add_argument('--agent', action='store_true', help='接本地 coding agent 自动回复')
     p.set_defaults(fn=cmd_listen)
     p = sub.add_parser('web', help='启动 web 控制台(多账号管理/设置/日志)')

@@ -1,10 +1,11 @@
 """web API 的请求体。字段在这里严格校验,路由里只管业务。"""
-from typing import List, Literal, Optional
+from typing import Annotated, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
 IdList = Field(default_factory=list, max_length=200)
 Region = Literal['feishu', 'lark']
+ChatId = Annotated[str, Field(pattern=r'^[0-9]{1,32}$')]
 
 
 class AccountCreate(BaseModel):
@@ -49,6 +50,7 @@ class SettingsIn(BaseModel):
     system_prompt: str = Field('', max_length=8000)
     context_scope: Literal['anchor', 'chat', 'global'] = 'anchor'
     mark_read: bool = True
+    listen_chats: Optional[List[ChatId]] = Field(None, max_length=200)
     reply_in_topic: bool = True                           # 话题里的消息: 回到话题 / 发到外面的主会话
     reply_mode: Literal['direct', 'quote', 'thread'] = 'direct'   # 主会话的消息: 直接发 / 引用 / 开话题
     reply_signature: str = Field('', max_length=100)      # 加在 agent 发的消息末尾

@@ -1,6 +1,6 @@
 import { ArrowRight, ChevronRight, Trash2, X } from 'lucide-react'
 import { type KeyboardEvent, type ReactNode, useEffect, useState } from 'react'
-import { type Account, type Person, type Runtime, type Settings, type Triggers, api, enc } from '../api'
+import { type Account, type DirectoryEntry, type Runtime, type Settings, type Triggers, api, enc } from '../api'
 import { Link, navigate } from '../router'
 import { useConsole } from '../store'
 import { AccountAvatar, Avatar, Button, Card, Confirm, Field, Input, Seg, SwitchRow, TagInput, Textarea, attempt, cn, toast } from '../ui'
@@ -15,40 +15,49 @@ const SECTIONS = [
   { id: 'danger', label: '危险操作' },
 ]
 
-/** 名单里的人: 按名字搜索添加,显示头像和名字;也可以直接粘贴 user_id 回车 */
-function PeopleInput({ accountId, value, onChange }: { accountId: string; value: string[]; onChange: (v: string[]) => void }) {
-  const [names, setNames] = useState<Record<string, Person>>({})
+function DirectoryInput({ accountId, kind = 'people', value, onChange }: {
+  accountId: string; kind?: 'people' | 'groups'; value: string[]; onChange: (v: string[]) => void
+}) {
+  const [names, setNames] = useState<Record<string, DirectoryEntry>>({})
   const [q, setQ] = useState('')
-  const [results, setResults] = useState<Person[] | null>(null)
+  const [results, setResults] = useState<DirectoryEntry[] | null>(null)
   const [busy, setBusy] = useState(false)
-  const base = `/accounts/${enc(accountId)}/people`
-  const remember = (ps: Person[]) => setNames((cur) => ({ ...cur, ...Object.fromEntries(ps.map((p) => [p.id, p])) }))
+  const base = `/accounts/${enc(accountId)}/${kind}`
+  const groups = kind === 'groups'
+  const remember = (ps: DirectoryEntry[]) => setNames((cur) => ({ ...cur, ...Object.fromEntries(ps.map((p) => [p.id, p])) }))
 
   useEffect(() => {
     const missing = value.filter((id) => !names[id])
-    if (missing.length) api<Person[]>('GET', `${base}?ids=${enc(missing.join(','))}`).then(remember).catch(() => undefined)
+    if (missing.length) api<DirectoryEntry[]>('GET', `${base}?ids=${enc(missing.join(','))}`).then(remember).catch(() => undefined)
   }, [value.join(','), base])
 
   useEffect(() => {
     const text = q.trim()
-    if (!text || /^\d+$/.test(text)) {
+    if (!text || (!groups && /^\d+$/.test(text))) {
       setResults(null)
       return
     }
+    let current = true
+    setResults(null)
     const t = setTimeout(() => {
       setBusy(true)
-      api<Person[]>('GET', `${base}?q=${enc(text)}`)
-        .then(setResults)
+      api<DirectoryEntry[]>('GET', `${base}?q=${enc(text)}`)
+        .then((entries) => { if (current) setResults(entries) })
         .catch((e: Error) => {
+          if (!current) return
           setResults([])
           toast(e.message, true)
         })
-        .finally(() => setBusy(false))
+        .finally(() => { if (current) setBusy(false) })
     }, 300)
-    return () => clearTimeout(t)
-  }, [q, base])
+    return () => {
+      current = false
+      clearTimeout(t)
+      setBusy(false)
+    }
+  }, [q, base, groups])
 
-  const add = (p: Person) => {
+  const add = (p: DirectoryEntry) => {
     remember([p])
     if (!value.includes(p.id)) onChange([...value, p.id])
     setQ('')
@@ -59,7 +68,7 @@ function PeopleInput({ accountId, value, onChange }: { accountId: string; value:
     const text = q.trim()
     if (e.key === 'Enter') {
       e.preventDefault()
-      if (/^\d+$/.test(text)) add({ id: text, name: '', desc: '', avatar: '' })
+      if (!groups && /^\d+$/.test(text)) add({ id: text, name: '', desc: '', avatar: '' })
       else if (results?.length) add(results[0]!)
     } else if (e.key === 'Backspace' && !q && value.length) {
       onChange(value.slice(0, -1))
@@ -74,8 +83,8 @@ function PeopleInput({ accountId, value, onChange }: { accountId: string; value:
         {value.map((id) => {
           const name = names[id]?.name || id
           return (
-            <span key={id} title={`user_id ${id}`} className="inline-flex h-6 items-center gap-1 rounded-full bg-surface-3 pr-1 pl-0.5 text-caption shadow-raised dark:bg-fill-3">
-              <Avatar src={`/api/accounts/${enc(accountId)}/avatars/user/${id}`} name={name} size="xs" />
+            <span key={id} title={id} className="inline-flex h-6 items-center gap-1 rounded-full bg-surface-3 pr-1 pl-0.5 text-caption shadow-raised dark:bg-fill-3">
+              <Avatar src={names[id]?.avatar || `/api/accounts/${enc(accountId)}/avatars/${groups ? 'chat' : 'user'}/${enc(id)}`} name={name} size="xs" />
               <span className="max-w-32 truncate">{name}</span>
               <button type="button" aria-label={`移除 ${name}`} className="press grid size-4 place-items-center rounded-full text-fg-3 hover:bg-fill-3 hover:text-fg-1" onClick={() => onChange(value.filter((x) => x !== id))}>
                 <X className="size-3" />
@@ -89,13 +98,14 @@ function PeopleInput({ accountId, value, onChange }: { accountId: string; value:
           onChange={(e) => setQ(e.target.value)}
           onKeyDown={onKey}
           onBlur={() => setResults(null)}
-          placeholder={value.length ? '' : '输入名字搜索'}
+          placeholder={groups ? '输入群名或群 ID' : value.length ? '' : '输入名字搜索'}
+          aria-label={groups ? '搜索群聊' : undefined}
           className="h-6 min-w-24 flex-1 bg-transparent px-1 text-small outline-none placeholder:text-fg-4"
         />
       </div>
-      {results !== null && (
+      {(busy || results !== null) && (
         <div className="menu-panel absolute inset-x-0 top-full z-20 mt-1 max-h-64 overflow-y-auto rounded-md p-1">
-          {results.length ? results.map((p) => (
+          {results?.length ? results.map((p) => (
             <button
               key={p.id}
               type="button"
@@ -210,6 +220,17 @@ export function SettingsPage({ account: a }: { account: Account }) {
               </Field>
               <div className="mt-2 border-t border-line-1">
                 <SwitchRow title="随控制台自动启动" hint="运行 lark web 时自动开始接收消息。" checked={s.autostart} onChange={(v) => set('autostart', v)} />
+                <SwitchRow
+                  title="只监听指定群聊"
+                  hint="开启后按群查询新消息。群名单为空时暂停接收。"
+                  checked={s.listen_chats != null}
+                  onChange={(v) => set('listen_chats', v ? [] : null)}
+                />
+                {s.listen_chats != null && (
+                  <Field label="监听群聊">
+                    <DirectoryInput accountId={a.id} kind="groups" value={s.listen_chats} onChange={(v) => set('listen_chats', v)} />
+                  </Field>
+                )}
               </div>
             </Card>
           </Section>
@@ -350,7 +371,7 @@ export function SettingsPage({ account: a }: { account: Account }) {
                     {([['include_senders', '只处理这些发送者'], ['exclude_senders', '忽略这些发送者']] as const).map(([k, l]) => (
                       <div key={k} className="flex flex-col gap-1.5">
                         <span className="text-small font-medium">{l}</span>
-                        <PeopleInput accountId={a.id} value={s.triggers[k]} onChange={(v) => trig(k, v)} />
+                        <DirectoryInput accountId={a.id} value={s.triggers[k]} onChange={(v) => trig(k, v)} />
                       </div>
                     ))}
                   </div>

@@ -80,8 +80,11 @@ def build_router(mgr: Manager, auth_required: bool) -> APIRouter:
         return mgr.get_settings(account_id)
 
     @r.put('/accounts/{account_id}/settings')
-    async def put_settings(account_id: str, body: SettingsIn):
-        return mgr.save_settings(account_id, body.model_dump())
+    async def put_settings(account_id: str, body: SettingsIn) -> dict:
+        data = body.model_dump()
+        if 'listen_chats' not in body.model_fields_set:
+            data.pop('listen_chats')
+        return mgr.save_settings(account_id, data)
 
     @r.post('/accounts/{account_id}/login/qr')
     async def login_qr(account_id: str, body: LoginStart = None):
@@ -169,6 +172,13 @@ def build_router(mgr: Manager, auth_required: bool) -> APIRouter:
             raise
         except Exception as e:
             raise ValueError(f'搜索失败: {e}')
+
+    @r.get('/accounts/{account_id}/groups')
+    async def groups(account_id: str, q: str = Query('', max_length=50), ids: str = Query('', max_length=6600)) -> list:
+        try:
+            return await asyncio.to_thread(mgr.groups, account_id, q.strip(), ids.split(',')[:200])
+        except RequestException as exc:
+            raise HTTPException(status_code=502, detail='暂时无法查询飞书群聊') from exc
 
     @r.get('/accounts/{account_id}/memory')
     async def get_memory(account_id: str):

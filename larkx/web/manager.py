@@ -20,7 +20,7 @@ from .. import accounts, image_archive, memory, profile, tasks
 from ..agent import get_backend
 from ..agent.backend import BACKENDS
 from ..auth import AuthExpired, LarkAuth
-from ..client import LarkClient
+from ..client import GROUP_CHAT_TYPES, LarkClient
 from ..listener import Listener
 from ..media import IMAGE_MESSAGE_TYPE, download_message_image
 from ..region import REGIONS, get_region
@@ -241,6 +241,7 @@ class Manager:
             'system_prompt': cfg['system_prompt'],
             'context_scope': cfg['context_scope'],
             'mark_read': bool(cfg['mark_read']),
+            'listen_chats': cfg['listen_chats'],
             'reply_in_topic': bool(cfg['reply_in_topic']),
             'reply_mode': cfg['reply_mode'],
             'reply_signature': cfg['reply_signature'],
@@ -256,7 +257,9 @@ class Manager:
         workdir = data['workdir'].strip()
         if workdir and not os.path.isdir(workdir):
             raise ValueError(f'工作目录不存在: {workdir}')
-        data = {**data, 'workdir': workdir}
+        data = {'listen_chats': accounts.get_settings(account_id)['listen_chats'], **data, 'workdir': workdir}
+        if data['listen_chats'] is not None:
+            data['listen_chats'] = list(dict.fromkeys(data['listen_chats']))
         accounts.update_meta(account_id, name=data['remark'].strip(), autostart=data['autostart'])
         accounts.save_settings(account_id, data)
         return {'applied': self._apply_running(account_id)}
@@ -545,6 +548,23 @@ class Manager:
                 logger.bind(account=account_id).debug(f'查名字失败(只显示 id): {e}')
         return [{'id': i, 'name': names.get(i) or self._names.get((account_id, i)) or '', 'desc': '',
                  'avatar': f'/api/accounts/{account_id}/avatars/user/{i}'} for i in ids]
+
+    def groups(self, account_id: str, query: str = '', ids=()) -> list:
+        account_id = self.require(account_id)
+        ids = list(dict.fromkeys(i for i in ids if re.fullmatch(r'[0-9]{1,32}', i)))
+        if query and re.fullmatch(r'[0-9]{1,32}', query):
+            ids = [query]
+        if not ids and not query:
+            return []
+        client = self.api_client(account_id)
+        if ids:
+            results = [{'id': chat_id, 'name': info.get('name') or chat_id, 'desc': ''}
+                       for chat_id, info in client.get_chats_info(ids).items() if info.get('type') in GROUP_CHAT_TYPES]
+        else:
+            results = [{'id': str(r['id']), 'name': _plain(r.get('title')), 'desc': _plain(r.get('summary'))}
+                       for r in client.search(query, groups_only=True)
+                       if r.get('type') == 'group' and re.fullmatch(r'[0-9]{1,32}', str(r.get('id')))]
+        return [{**r, 'avatar': f'/api/accounts/{account_id}/avatars/chat/{r["id"]}'} for r in results]
 
     # ---------- 长期记忆、定时任务 ----------
     def memory(self, account_id: str) -> dict:

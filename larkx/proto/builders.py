@@ -43,7 +43,7 @@ def build_create_chat_packet(user_id: str, request_id: str) -> P.Packet:
     return wrap_packet(13, req, request_id)
 
 
-def build_search_packet(query: str, request_id: str, locale: str='zh_CN') -> P.Packet:
+def build_search_packet(query: str, request_id: str, locale: str='zh_CN', *, groups_only: bool = False) -> P.Packet:
     req = P.UniversalSearchRequest()
     req.header.searchSession = generate_request_cid()
     req.header.sessionSeqId = 1
@@ -60,10 +60,7 @@ def build_search_packet(query: str, request_id: str, locale: str='zh_CN') -> P.P
     item4 = P.EntityItem()
     item4.type = 10
     item4.filter.CopyFrom(P.EntityItem.EntityFilter())
-    req.header.searchContext.entityItems.append(item1)
-    req.header.searchContext.entityItems.append(item2)
-    req.header.searchContext.entityItems.append(item3)
-    req.header.searchContext.entityItems.append(item4)
+    req.header.searchContext.entityItems.extend([item3] if groups_only else [item1, item2, item3, item4])
     req.header.searchContext.commonFilter.includeOuterTenant = 1
     req.header.searchContext.sourceKey = 'messenger'
     req.header.locale = locale

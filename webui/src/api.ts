@@ -105,6 +105,7 @@ export interface Settings {
   system_prompt: string
   context_scope: string
   mark_read: boolean
+  listen_chats: string[] | null
   reply_in_topic: boolean
   reply_mode: string
   reply_signature: string
@@ -115,7 +116,7 @@ export interface Settings {
   triggers: Triggers
 }
 
-export interface Person {
+export interface DirectoryEntry {
   id: string
   name: string
   desc: string

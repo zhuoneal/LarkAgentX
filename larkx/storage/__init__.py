@@ -1,7 +1,7 @@
 import json
 from datetime import datetime
 from typing import Optional
-from sqlalchemy import and_, create_engine, desc, exists, func, or_
+from sqlalchemy import and_, case, create_engine, desc, exists, func, or_
 from sqlalchemy.orm import aliased, sessionmaker
 from .. import accounts
 from ..config import load_config
@@ -460,12 +460,23 @@ class Storage:
         finally:
             s.close()
 
-    def latest_message_time(self) -> int:
+    def latest_message_time(self, chat_ids: Optional[frozenset[str]] = None) -> int:
         s = self.Session()
         try:
-            return int(s.query(func.max(Message.create_time)).filter(Message.position > 0).scalar() or 0)
+            query = s.query(func.max(Message.create_time)).filter(Message.position > 0)
+            if chat_ids is not None:
+                query = query.filter(Message.chat_id.in_(chat_ids))
+            return int(query.scalar() or 0)
         finally:
             s.close()
+
+    def recent_topic_candidates(self, chat_id: str, limit: int) -> list[str]:
+        """查询本群最近话题及可能成为话题根的群消息 ID，不读取消息正文。"""
+        anchor = case((Message.anchor != '', Message.anchor), else_=Message.msg_id)
+        with self.Session() as session:
+            rows = (session.query(anchor).filter(Message.chat_id == chat_id, Message.msg_type_name != 'SYSTEM')
+                    .group_by(anchor).order_by(desc(func.max(Message.create_time))).limit(limit).all())
+            return [thread_id for (thread_id,) in rows]
 
     def last_out_content(self, chat_id: str) -> str:
         """这个会话里最近一条我发出的消息内容。"""
@@ -477,12 +488,15 @@ class Storage:
         finally:
             s.close()
 
-    def messages_since(self, since_ts: int, limit: int = 500) -> list:
+    def messages_since(self, since_ts: int, limit: int = 500,
+                       chat_ids: Optional[frozenset[str]] = None) -> list:
         """since_ts 之后的消息(按时间正序,最多 limit 条,取最新的那些)。每日回顾用。"""
         s = self.Session()
         try:
-            rows = (_without_echo_twins(s.query(Message)).filter(Message.create_time >= int(since_ts))
-                    .order_by(desc(Message.create_time), desc(Message.id)).limit(limit).all())
+            query = _without_echo_twins(s.query(Message)).filter(Message.create_time >= int(since_ts))
+            if chat_ids is not None:
+                query = query.filter(Message.chat_id.in_(chat_ids))
+            rows = query.order_by(desc(Message.create_time), desc(Message.id)).limit(limit).all()
             rows.reverse()
             return rows
         finally:

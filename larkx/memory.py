@@ -6,6 +6,7 @@
 """
 import os
 from pathlib import Path
+from typing import Optional
 
 from . import accounts
 from .locks import FileLock
@@ -106,10 +107,11 @@ REVIEW_PROMPT = ('现在是每日回顾:下面是最近 24 小时的聊天记录
                  '记忆要保持精简,宁缺毋滥。不要给任何人发消息,整理完直接结束。')
 
 
-def review_transcript(storage, since_ts: int, my_user_id: str = '') -> str:
+def review_transcript(storage, since_ts: int, my_user_id: str = '',
+                      chat_ids: Optional[frozenset[str]] = None) -> str:
     """每日回顾要读的聊天记录:最多 REVIEW_MAX_MESSAGES 条,每条最多 REVIEW_MAX_CHARS 字。"""
     lines, chat = [], None
-    for m in storage.messages_since(since_ts, REVIEW_MAX_MESSAGES):
+    for m in storage.messages_since(since_ts, REVIEW_MAX_MESSAGES, chat_ids):
         name = m.chat_name or storage.get_chat_name(m.chat_id) or m.chat_id
         if name != chat:
             chat = name

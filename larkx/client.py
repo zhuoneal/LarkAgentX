@@ -14,6 +14,7 @@ CMD_PUSH_MESSAGES = 6    # 新消息推送
 CMD_BATCH_COPY = 134     # 逐条转发:只推来消息 id 和最后一条
 CMD_PUSH_SID = 6000      # 只推来 sid,完整内容要按 sid 再拉
 CMD_PUSH_TOPIC_MESSAGES = 8320  # 独立的话题消息推送
+GROUP_CHAT_TYPES = (2, 3, 'GROUP', 'TOPIC_GROUP')
 
 
 class LarkClient:
@@ -25,6 +26,7 @@ class LarkClient:
             self.auth.validate(fetch_profile=True)
             self.auth.save()
         self.loop = asyncio.new_event_loop()
+        self.account_push_enabled = True
         self._loop_started = False
         self._thread_chats = {}
         self._self_chats = {}
@@ -120,6 +122,8 @@ class LarkClient:
             try:
                 async for raw in ws:
                     try:
+                        if not self.account_push_enabled:
+                            break
                         _, packet = decoders.parse_ws_frame(raw)
                         if 'json' in packet:
                             continue   # payloadEncoding=json 的帧不是消息推送,也不带 sid
@@ -148,8 +152,8 @@ class LarkClient:
             self.log.warning(f'有 {self._bad_frames} 个 WS 帧解析失败,已跳过。最近一次: {error!r}')
             self._bad_frame_warned, self._bad_frames = now, 0
 
-    async def _pull_sids(self, sids, on_message):
-        if not sids:
+    async def _pull_sids(self, sids, on_message) -> None:
+        if not sids or not self.account_push_enabled:
             return
         try:
             resp = await asyncio.to_thread(self.api, 'improto.PullPacketsBySidsRequest', {'sids': sids})
@@ -169,6 +173,8 @@ class LarkClient:
                 if msg.get('from_id') and msg.get('chat_id')]
 
     async def _batch_copy(self, payload: bytes, on_message):
+        if not self.account_push_enabled:
+            return
         try:
             ids, msgs = decoders.batch_copy_messages(payload)
             have = {str(m.get('msg_id')) for m in msgs}
@@ -182,8 +188,10 @@ class LarkClient:
         for msg in msgs:
             await self._dispatch(msg, on_message)
 
-    async def _dispatch(self, msg, on_message):
+    async def _dispatch(self, msg, on_message) -> None:
         try:
+            if not self.account_push_enabled:
+                return
             # 推送里没有会话模式,话题群的根消息要查过 chatMode 才能归到它自己的话题
             if msg['scope'] == 'chat' and msg.get('chat_type') == 2 and await asyncio.to_thread(self.is_thread_chat, msg['chat_id']):
                 msg['scope'], msg['anchor'] = decoders.resolve_scope(msg['msg_id'], msg['msg_type'], 2, '', '', thread_chat=True)
@@ -289,6 +297,8 @@ class LarkClient:
 
         out, cursor = [], 0
         for _ in range(max_pages):
+            if not self.account_push_enabled:
+                break
             data = {'type': 'INBOX', 'pullType': 'LOAD_MORE' if cursor else 'REFRESH', 'count': 100}
             if cursor:
                 data['cursor'] = cursor
@@ -296,7 +306,7 @@ class LarkClient:
             cards = resp.get('cards') or []
             out += chat_ids(cards)
             for box in cards:
-                if box.get('type') in (5, 'BOX') and int(box.get('updateTime') or 0) >= since:
+                if self.account_push_enabled and box.get('type') in (5, 'BOX') and int(box.get('updateTime') or 0) >= since:
                     inner = self.api('feed.PullFeedCardsRequest', {'type': 'INBOX', 'pullType': 'REFRESH', 'count': 100,
                                                                    'parentCardId': int(box['id'])}) or {}
                     out += chat_ids(inner.get('cards') or [])
@@ -305,14 +315,21 @@ class LarkClient:
                 break
         return list(dict.fromkeys(out))
 
-    def last_positions(self, chat_ids) -> dict:
+    def last_positions(self, chat_ids, *, groups_only: bool = False) -> dict:
         """各会话在服务端最新一条消息的 position。"""
+        return {cid: int(info.get('lastMessagePosition') or 0)
+                for cid, info in self.get_chats_info(chat_ids).items()
+                if not groups_only or info.get('type') in GROUP_CHAT_TYPES}
+
+    def get_chats_info(self, chat_ids) -> dict:
         out = {}
         chat_ids = [str(c) for c in chat_ids]
         for i in range(0, len(chat_ids), 20):
-            resp = self.api('chats.PullChatsByIdsRequest', {'chatIds': chat_ids[i:i + 20]})
+            batch = chat_ids[i:i + 20]
+            resp = self.api('chats.PullChatsByIdsRequest', {'chatIds': batch})
             for cid, info in ((resp or {}).get('chats') or {}).items():
-                out[str(cid)] = int(info.get('lastMessagePosition') or 0)
+                if str(cid) in batch:
+                    out[str(cid)] = info
         return out
 
     def is_bot(self, user_id: str) -> bool:
@@ -329,8 +346,8 @@ class LarkClient:
             self._bots[uid] = v.get('type') in (2, 3, 'BOT', 'AI')
         return self._bots[uid]
 
-    def search(self, query: str):
-        pkt = builders.build_search_packet(query, generate_long_request_id(), self.auth.region.locale)
+    def search(self, query: str, *, groups_only: bool = False) -> list:
+        pkt = builders.build_search_packet(query, generate_long_request_id(), self.auth.region.locale, groups_only=groups_only)
         return builders.decode_search_response(self._gateway_post(pkt))
 
     def create_chat(self, user_id: str):
@@ -377,12 +394,9 @@ class LarkClient:
         from protobuf_to_dict import protobuf_to_dict
         return protobuf_to_dict(resp_pkt)
 
-    def get_chat_info(self, chat_id: str):
-        resp = self.api('chats.PullChatsByIdsRequest', {'chatIds': [str(chat_id)]})
-        chats = (resp or {}).get('chats') or {}
-        for _, chat in chats.items():
-            return chat
-        return None
+    def get_chat_info(self, chat_id: str) -> Optional[dict]:
+        chat_id = str(chat_id)
+        return self.get_chats_info([chat_id]).get(chat_id)
 
     def is_thread_chat(self, chat_id: str) -> bool:
         chat_id = str(chat_id)
@@ -428,10 +442,11 @@ class LarkClient:
         return out
 
     def pull_thread_history(self, chat_id: str, thread_id: str, count: int,
-                            before: Optional[int] = None) -> tuple[list, Optional[int]]:
+                            before: Optional[int] = None, *, thread: Optional[dict] = None,
+                            after_position: int = 0) -> tuple[list, Optional[int]]:
         """使用话题自己的位置分页，兼容用根消息 ID 标识的旧式回复。"""
-        meta = self.api('thread.PullThreadsByIDsRequest', {'threadIds': [thread_id]}) or {}
-        thread = (meta.get('threads') or {}).get(thread_id)
+        if thread is None:
+            thread = self.get_threads_info([thread_id]).get(thread_id)
         if thread is None:
             replies = self.api('replies.PullRepliesReqeust', {'rootId': thread_id}) or {}
             ids = list(dict.fromkeys(replies.get('childIds') or []))
@@ -443,7 +458,7 @@ class LarkClient:
         if str(thread.get('channelId') or chat_id) != chat_id:
             raise ValueError('话题不属于当前群聊')
         last = int(thread.get('lastVisibleMessagePosition') or thread.get('lastMessagePosition') or 0)
-        first = max(1, int(thread.get('messageStartPosition') or 0))
+        first = max(1, int(thread.get('messageStartPosition') or 0), after_position + 1)
         end = min(last, before - 1) if before is not None else last
         if end < first:
             return [], None
@@ -458,6 +473,13 @@ class LarkClient:
                     for value in (response.get('messages') or {}).values()]
         root_id = str(thread.get('rootMessageId') or thread_id)
         return self._topic_replies(messages, chat_id, thread_id, root_id), start if start > first else None
+
+    def get_threads_info(self, thread_ids: list[str]) -> dict:
+        if not thread_ids:
+            return {}
+        response = self.api('thread.PullThreadsByIDsRequest', {'threadIds': thread_ids}) or {}
+        threads = response.get('threads') or {}
+        return {thread_id: threads[thread_id] for thread_id in thread_ids if thread_id in threads}
 
     @staticmethod
     def _topic_replies(messages: list, chat_id: str, thread_id: str, root_id: str) -> list:
